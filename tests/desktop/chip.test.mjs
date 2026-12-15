@@ -63,3 +63,12 @@ test('the tooltip keeps one line per entry', () => {
   const src = readFileSync(new URL('../../desktop/plugin.js', import.meta.url), 'utf8')
   assert.match(src, /label: jsx\("span", \{ style: \{ whiteSpace: "pre-line" \}, children: model\.tip \}\)/)
 })
+
+test('the chip reads the redesign tokens, falling back to the classic ones', () => {
+  const src = readFileSync(new URL('../../desktop/plugin.js', import.meta.url), 'utf8')
+  assert.match(src, /const TYPE = "var\(--portal-type-micro-size, 0\.6875rem\)"/)
+  assert.match(src, /"var\(--portal-text-primary, var\(--ui-text-tertiary\)\)"/)
+  assert.match(src, /"var\(--portal-status-attention, var\(--ui-yellow\)\)"/)
+  assert.match(src, /"var\(--portal-status-pending, var\(--ui-orange\)\)"/)
+  assert.match(src, /"var\(--portal-status-error-ink, var\(--ui-red\)\)"/)
+})

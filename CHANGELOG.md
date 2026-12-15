@@ -2,6 +2,12 @@
 
 All notable changes to this plugin. Versions follow [SemVer](https://semver.org); each release is a `vX.Y.Z` tag with a GitHub Release.
 
+## 0.6.1 — 2026-12-15
+
+The Desktop status-bar chip adopts the 1.x status bar's type and ink.
+
+- The chip now reads the redesign's tokens with the classic names as the fallback: its label and glyph take the redesign's micro type size (`--portal-type-micro-size`, 12px) where the classic bar drew them at 11px and 11.2px, and its neutral ink is the primary ink every 1.x chip uses; the near, unverified and blocked tones follow the redesign's amber, orange and soft-red roles. The host swaps the glyphs for its pixel set on its own. On a Desktop without those tokens the chip renders exactly as before.
+
 ## 0.6.0 — 2026-11-15
 
 A refusal can now hand the turn to the profile's fallback provider instead of ending it.

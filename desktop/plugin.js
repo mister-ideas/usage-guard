@@ -15,16 +15,21 @@ const POLL_MS = 60000;
 // Atom fallback for a Desktop without `host.state.profile`.
 const NO_PROFILE = { get: () => "", subscribe: () => () => {}, listen: () => () => {} };
 
-// Colours come from the host theme only, so the chip follows light and dark.
+// Colours come from the host theme only, so the chip follows light and dark. Under the 1.x
+// redesign the status bar is a strip of 20px chips drawn in primary ink at the micro type size;
+// the portal roles lead and the classic names stay as the fallback for a desktop without them.
 const TONE = {
-  ok: "var(--ui-text-tertiary)",
-  passthrough: "var(--ui-text-tertiary)",
-  idle: "var(--ui-text-tertiary)",
-  stale: "var(--ui-text-tertiary)",
-  near: "var(--ui-yellow)",
-  unverified: "var(--ui-orange)",
-  blocked: "var(--ui-red)",
+  ok: "var(--portal-text-primary, var(--ui-text-tertiary))",
+  passthrough: "var(--portal-text-primary, var(--ui-text-tertiary))",
+  idle: "var(--portal-text-primary, var(--ui-text-tertiary))",
+  stale: "var(--portal-text-primary, var(--ui-text-tertiary))",
+  near: "var(--portal-status-attention, var(--ui-yellow))",
+  unverified: "var(--portal-status-pending, var(--ui-orange))",
+  blocked: "var(--portal-status-error-ink, var(--ui-red))",
 };
+// The redesign's chip type (12px, --portal-type-micro-size); the classic bar's 11px otherwise.
+// The glyph is 1em, so it takes the same size as the label.
+const TYPE = "var(--portal-type-micro-size, 0.6875rem)";
 const ICON = { stale: "shield", idle: "shield", ok: "shield", passthrough: "shield", near: "warning", unverified: "warning", blocked: "debug-pause" };
 
 const STATE_TEXT = {
@@ -102,8 +107,8 @@ function GuardChip({ ctx }) {
       "aria-label": model.tip,
       "data-state": model.state,
       style: { display: "inline-flex", alignItems: "center", gap: 4, height: "100%", padding: "0 6px",
-        color, fontSize: "0.6875rem", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" },
-      children: [jsx(Codicon, { name: ICON[model.state] || "shield", size: "0.7rem" }), jsx("span", { children: model.text })],
+        color, fontSize: TYPE, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" },
+      children: [jsx(Codicon, { name: ICON[model.state] || "shield", size: TYPE }), jsx("span", { children: model.text })],
     }),
   });
 }
