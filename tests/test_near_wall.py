@@ -116,4 +116,5 @@ def test_register_adds_request_shaper_and_notice_hook(guard):
             seen["hooks"].append(name)
 
     guard.register(Ctx())
-    assert seen == {"mw": ["llm_execution", "llm_request"], "hooks": ["pre_llm_call"]}
+    assert seen == {"mw": ["llm_execution", "llm_request"],
+                    "hooks": ["pre_llm_call", "pre_tool_call", "pre_auxiliary_call"]}

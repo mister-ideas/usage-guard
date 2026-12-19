@@ -2,6 +2,27 @@
 
 All notable changes to this plugin. Versions follow [SemVer](https://semver.org); each release is a `vX.Y.Z` tag with a GitHub Release.
 
+## 0.7.0 — 2026-12-19
+
+The guard now checks every path that spends the plan, and leaves to Hermes and the Claude subscription plugin what they now do themselves.
+
+**Added**
+
+- **`delegate_task` is checked before it starts subagents.** A `spawn` or `continue` is refused with one message when the provider the children would use (`delegation.provider`, else the parent's) is confirmed at its limit, instead of starting subagents whose requests are each refused. Only a reading that shows a window at or over the threshold blocks here; a stale or missing reading never does, because every child request still passes the main gate. `list`, `steer` and `stop` are never blocked.
+- **Auxiliary calls are refused on a Hermes that allows it.** Where Hermes defines the `auxiliary_execution` middleware ([NousResearch/hermes-agent#140694](https://github.com/NousResearch/hermes-agent/pull/140694)), compression, titles, vision, MoA advisors (streamed ones too), prompt-cache keep-alives and the goal judge are refused at the limit like any main-loop request. The refusal is marked so Hermes raises instead of using its text as a summary or title. Turned on by feature detection; nothing to configure.
+- **Auxiliary calls are watched where they cannot be refused.** On current Hermes releases, each auxiliary call that reaches a guarded provider at its limit is logged and counted per task in `/usage-guard`, with the `auxiliary.<task>` setting that keeps it off the subscription.
+- **`/usage-guard` says what it checks**: chat turns, subagents, cron, background reviews, kanban workers, MoA turns, `delegate_task`, and whether auxiliary calls are refused or only watched.
+
+**Changed**
+
+- **A provider whose own plugin refuses before a billed request is handed over.** The Claude subscription plugin's `extra_usage: ask` or `stop` refuses on every path its provider serves, auxiliary calls included, with `extra_usage_reserve_percent` for a margin and a hand-off to the next pooled login or `fallback_providers`. While it is set, `claude-subscription-directsdk-experimental` in `provider_keys` is no longer gated, read or warned about a second time, and `/usage-guard` lists it as *handed over*. Under `allow` or `notify` (its default, which only logs) the guard keeps gating it and logs once how to hand it over. The built-in `anthropic` provider is unaffected.
+- The MoA default slots follow current Hermes (`openai-codex` / `gpt-6.1-sol`), so a default preset resolves to the providers Hermes actually calls.
+- The host-contract CI job runs against current Hermes `main` on Python 3.14.
+
+**Removed**
+
+- **The Desktop status-bar chip and its `GET /api/plugins/usage-guard/status` route.** Hermes Desktop now shows each provider's usage in its model picker, with warning colours near the limit. `/usage-guard` still prints the guard's decision. The Node test job and the chip screenshots and demo clip go with it.
+
 ## 0.6.1 — 2026-12-15
 
 The Desktop status-bar chip adopts the 1.x status bar's type and ink.

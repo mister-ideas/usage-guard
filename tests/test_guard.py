@@ -705,7 +705,10 @@ def test_manifest_declares_exactly_what_register_adds(guard):
             seen["tools"].append(a)
 
     guard.register(Ctx())
-    assert sorted(manifest["provides_middleware"]) == sorted(seen["mw"])
+    # auxiliary_execution is registered only on a Hermes that has that kind; this
+    # offline run has none, so it is the one declared kind left unregistered.
+    assert not guard.host_supports_auxiliary_execution()
+    assert sorted(manifest["provides_middleware"]) == sorted(seen["mw"] + ["auxiliary_execution"])
     assert sorted(manifest["provides_hooks"]) == sorted(seen["hooks"])
     assert manifest["provides_tools"] == [] and seen["tools"] == []
     assert seen["commands"] == ["usage-guard"]
