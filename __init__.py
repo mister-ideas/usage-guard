@@ -23,11 +23,26 @@ while that payload's values are percentages, so a 1% window arrives as 100%. Suc
 a lone 100% is treated as unconfirmed rather than full (see
 ``_mark_unconfirmed_full``). Refusal replies are marked
 usage_guard_blocked so host auxiliary paths reject them before provider dispatch.
-On stock Hermes this gates main-loop llm_execution dispatches, including MoA
-turns (the running preset's enabled slots are resolved and checked). Auxiliary
-calls — compression, vision, titles, and the MoA advisor fan-out — are
-observer-only upstream and are NOT gated. Other clients, in-flight requests,
-missing plugins, and credential mismatches remain outside this guard.
+
+Where the guard checks a request:
+
+- every main-loop dispatch (``llm_execution``): chat turns, subagent turns, cron
+  jobs, background reviews, kanban workers, plugin session forks and side
+  questions, and MoA turns (the running preset's enabled slots are checked);
+- ``delegate_task`` (``pre_tool_call``): a spawn or continue is refused up front
+  when a provider the children would use is confirmed at its limit, instead of
+  starting children that are each refused;
+- auxiliary calls (compression, titles, vision, MoA advisors, prompt-cache
+  keep-alives, the goal judge, ...): refused through ``auxiliary_execution`` on a
+  Hermes that has that middleware kind; on one that does not, they are observed
+  through ``pre_auxiliary_call`` and every call that reached a provider at its
+  limit is logged and counted in ``/usage-guard``.
+
+A provider plugin that enforces the same limit itself is handed over: the
+Claude subscription plugin's ``extra_usage`` ``ask``/``stop`` refuses before a
+billed request on every path, auxiliary calls included, so the guard stops
+gating that provider while it is set (see ``_native_guard``). Other clients,
+in-flight requests and credential mismatches remain outside this guard.
 """
 
 from __future__ import annotations
@@ -1034,12 +1049,15 @@ def _read_settings(get_config: Callable[[str, Any], Any]) -> tuple[dict[str, Any
 # ── decision ────────────────────────────────────────────────────────────────
 
 class _Decision:
-    __slots__ = ("allow", "notice", "reason")
+    __slots__ = ("allow", "notice", "reason", "exhausted")
 
-    def __init__(self, allow: bool, notice: str = "", reason: str = "") -> None:
+    def __init__(self, allow: bool, notice: str = "", reason: str = "", exhausted: bool = False) -> None:
         self.allow = allow
         self.notice = notice
         self.reason = reason
+        # True only when a reading shows a window at or over the threshold: the
+        # one refusal the cache alone can vouch for (no read, no clock).
+        self.exhausted = exhausted
 
 
 _undeclared_source_lock = threading.Lock()
@@ -1429,6 +1447,7 @@ def _decide_provider(
             threshold=settings["threshold_percent"],
         ),
         reason=windows_txt,
+        exhausted=True,
     )
 
 
@@ -1566,7 +1585,7 @@ def _spawn_poll_for_source(
 # defaults Hermes applies to an unconfigured preset; the host-contract test
 # asserts they still match the core's own constants.
 _MOA_DEFAULT_REFERENCE_MODELS: tuple[dict[str, str], ...] = (
-    {"provider": "openai-codex", "model": "gpt-5.5"},
+    {"provider": "openai-codex", "model": "gpt-6.1-sol"},
     {"provider": "openrouter", "model": "deepseek/deepseek-v4-pro"},
 )
 _MOA_DEFAULT_AGGREGATOR: dict[str, str] = {
@@ -1694,7 +1713,7 @@ def _gate_moa(kwargs: dict[str, Any], settings: dict[str, Any], config_ok: bool,
         )
     preset_name, slot_providers = resolved
     for slot_provider in slot_providers:
-        if slot_provider not in settings["provider_keys"]:
+        if not _guarded(slot_provider, settings):
             continue
         source_key = settings["provider_sources"].get(slot_provider, slot_provider)
         decision = _decide_provider(slot_provider, source_key, settings, config_ok)
@@ -1704,6 +1723,97 @@ def _gate_moa(kwargs: dict[str, Any], settings: dict[str, Any], config_ok: bool,
             return _blocked_response(kwargs.get("api_mode"), kwargs.get("model"),
                                      _refusal_text(settings, config_ok, decision.notice))
     return downstream(request)
+
+
+# ── providers that enforce the limit themselves ──────────────────────────────
+#
+# provider id -> (plugin id whose settings hold the policy, setting name, the
+# values that refuse before a billed request). The Claude subscription plugin's
+# ``extra_usage`` ``ask``/``stop`` (with ``extra_usage_reserve_percent`` for a
+# margin) refuses on every path its provider serves, auxiliary calls included,
+# and falls back to the next pooled login or ``fallback_providers``; while it is
+# set, gating the same provider again only adds a second usage read. Under
+# ``allow``/``notify`` (its default) nothing refuses, so the guard keeps gating
+# and says how to hand over.
+_NATIVE_GUARDS: dict[str, tuple[str, str, frozenset]] = {
+    "claude-subscription-directsdk-experimental": (
+        "claude-subscription-directsdk-experimental", "extra_usage", frozenset({"ask", "stop"})),
+    "claude-subscription-directsdk": (
+        "claude-subscription-directsdk", "extra_usage", frozenset({"ask", "stop"})),
+}
+_NATIVE_CONFIG_TTL_S = 15.0
+_native_lock = threading.Lock()
+_native_config_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_native_logged: set[tuple[str, str]] = set()
+
+
+def _host_config() -> dict[str, Any]:
+    """The active profile's config.yaml (read-only), cached briefly per profile.
+
+    Requests run on the hot path; a 15 s cache keeps the read off it while a
+    changed setting still takes effect within seconds.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+    except Exception:
+        return {}
+    key = os.path.dirname(os.path.dirname(os.path.dirname(_cache_path())))
+    now = time.monotonic()
+    with _native_lock:
+        hit = _native_config_cache.get(key)
+        if hit and now - hit[0] < _NATIVE_CONFIG_TTL_S:
+            return hit[1]
+    try:
+        config = load_config_readonly() or {}
+    except Exception:
+        config = {}
+    config = config if isinstance(config, dict) else {}
+    with _native_lock:
+        _native_config_cache[key] = (now, config)
+    return config
+
+
+def _plugin_setting(config: dict[str, Any], plugin_id: str, name: str) -> Any:
+    entry = ((config.get("plugins") or {}).get("entries") or {}).get(plugin_id) or {}
+    values = entry.get("settings") if isinstance(entry.get("settings"), dict) else entry.get("config")
+    return values.get(name) if isinstance(values, dict) else None
+
+
+def _native_guard(provider: str) -> Optional[str]:
+    """The provider plugin's own refusing policy (e.g. ``stop``), or None.
+
+    None also when the provider has no native guard, or its policy does not
+    refuse (``allow``/``notify``), so the caller keeps gating it.
+    """
+    spec = _NATIVE_GUARDS.get(provider)
+    if spec is None:
+        return None
+    plugin_id, name, refusing = spec
+    value = _plugin_setting(_host_config(), plugin_id, name)
+    value = value.strip().lower() if isinstance(value, str) else None
+    if value in refusing:
+        _log_native_once(provider, f"handed over: {plugin_id} {name}={value} refuses before a billed "
+                         "request on every path it serves, so usage-guard does not gate it again")
+        return value
+    _log_native_once(provider, (
+        f"still gated: {plugin_id} has its own limit policy, but {name} is "
+        f"{value or 'unset (notify)'}, which does not refuse. To hand this provider over, run "
+        f"`hermes config set plugins.entries.{plugin_id}.settings.{name} stop` (optionally "
+        f"`... extra_usage_reserve_percent 97` for a margin before the limit)"))
+    return None
+
+
+def _log_native_once(provider: str, text: str) -> None:
+    with _native_lock:
+        if (provider, text) in _native_logged:
+            return
+        _native_logged.add((provider, text))
+    LOG.info("usage-guard: provider %s %s", provider, text)
+
+
+def _guarded(provider: str, settings: dict[str, Any]) -> bool:
+    """Whether the guard decides for this provider: listed, and not handed over."""
+    return provider in settings["provider_keys"] and _native_guard(provider) is None
 
 
 # ── response shaping (per documented Hermes adapter shapes) ──────────────────
@@ -1791,6 +1901,8 @@ def gate_llm_execution(config_reader: Callable[[str, Any], Any], **kwargs: Any) 
             _log_ungated_once(provider)
             return downstream(request)
         _log_gating_once(settings)
+        if _native_guard(provider) is not None:
+            return downstream(request)
         source_key = settings["provider_sources"].get(provider, provider)
         decision = _decide_provider(provider, source_key, settings, config_ok)
         if decision.allow:
@@ -1814,6 +1926,135 @@ def gate_llm_execution(config_reader: Callable[[str, Any], Any], **kwargs: Any) 
         except Exception:  # pragma: no cover - last-resort belt
             LOG.exception("usage-guard: could not build the refusal response")
             raise
+
+
+# ── delegation: refuse a spawn up front (pre_tool_call) ─────────────────────
+
+_NOTICE_DELEGATION = (
+    "usage-guard did not start these subagents: {why} — at or over your limit of "
+    "{threshold:.0f}% used on `{provider}`, which they would use. Every request they made "
+    "would be refused, so nothing was started and nothing was sent. Wait for the reset, "
+    "or set `delegation.provider` to a provider that is not at its limit."
+)
+# delegate_task actions that start model requests (``spawn`` is the default).
+_DELEGATION_STARTS = frozenset({"", "spawn", "continue"})
+
+
+def _delegation_providers(session_id: Any) -> list[str]:
+    """Providers a ``delegate_task`` call can run its children on: the pinned
+    ``delegation.provider`` if any, else the parent's (children inherit it)."""
+    pinned = ((_host_config().get("delegation") or {}).get("provider"))
+    if isinstance(pinned, str) and pinned.strip():
+        return [pinned.strip()]
+    with _near_wall_lock:
+        parent = _session_provider.get(session_id) if isinstance(session_id, str) else None
+    return [parent] if parent else []
+
+
+def gate_delegation(config_reader: Callable[[str, Any], Any], **kwargs: Any) -> Any:
+    """``pre_tool_call`` hook: block a ``delegate_task`` spawn/continue whose children
+    would run on a provider the cache shows at or over its limit.
+
+    Cache only and exhaustion only: a stale or missing reading never blocks here,
+    because each child request still goes through the ``llm_execution`` gate,
+    which reads usage and applies the full policy. This hook only saves starting
+    children that would all be refused. Never raises.
+    """
+    try:
+        if kwargs.get("tool_name") != "delegate_task":
+            return None
+        args = kwargs.get("args") if isinstance(kwargs.get("args"), dict) else {}
+        action = args.get("action")
+        action = action.strip().lower() if isinstance(action, str) else ""
+        if action not in _DELEGATION_STARTS:
+            return None
+        settings, config_ok = _read_settings(config_reader)
+        if not config_ok:
+            return None  # the llm_execution gate refuses with the settings notice
+        for provider in _delegation_providers(kwargs.get("session_id")):
+            if not _guarded(provider, settings):
+                continue
+            source_key = settings["provider_sources"].get(provider, provider)
+            decision = _decide_provider(provider, source_key, settings, config_ok, spawn_poll=False)
+            if decision.allow or not decision.exhausted:
+                continue
+            record = _scaled_record(_read_cache().get("providers", {}).get(source_key),
+                                    settings["source_scales"].get(source_key, "percent"))
+            hits = _exhausted_windows(record or {}, settings["threshold_percent"], _now_utc())
+            LOG.warning("usage-guard refused delegate_task (%s) provider=%s: %s",
+                        action or "spawn", provider, decision.reason)
+            return {"action": "block", "message": _NOTICE_DELEGATION.format(
+                why=_why_refused(hits) if hits else decision.reason,
+                threshold=settings["threshold_percent"], provider=provider)}
+        return None
+    except Exception:
+        LOG.warning("usage-guard: could not check delegate_task; its subagents are still gated per request",
+                    exc_info=True)
+        return None
+
+
+# ── auxiliary calls ──────────────────────────────────────────────────────────
+
+AUXILIARY_EXECUTION = "auxiliary_execution"
+_aux_lock = threading.Lock()
+# (provider, aux_task) -> calls that reached a provider at its limit (watch mode).
+_aux_leaks: dict[tuple[str, str], int] = {}
+_aux_mode = {"value": "watch"}  # "gate" once register() finds the middleware kind
+
+
+def host_supports_auxiliary_execution() -> bool:
+    """True on a Hermes that defines the ``auxiliary_execution`` middleware kind."""
+    try:
+        from hermes_cli.middleware import VALID_MIDDLEWARE
+    except Exception:
+        return False
+    return AUXILIARY_EXECUTION in VALID_MIDDLEWARE
+
+
+def gate_auxiliary_execution(config_reader: Callable[[str, Any], Any], **kwargs: Any) -> Any:
+    """``auxiliary_execution`` middleware: the main-loop decision, applied to one
+    auxiliary provider attempt. A refusal is marked ``auxiliary_refused`` so the
+    host raises instead of handing the text to the caller as a summary, title or
+    vision answer. ``refusal_mode`` does not apply: an auxiliary refusal is never
+    a reply the user reads."""
+    out = gate_llm_execution(config_reader, **{**kwargs, "api_mode": "chat_completions"})
+    if getattr(out, "usage_guard_blocked", False) is True:
+        out.auxiliary_refused = True
+        if not out.choices[0].message.content:
+            out.choices[0].message.content = "usage-guard refused this auxiliary call"
+        LOG.warning("usage-guard refused auxiliary call task=%s provider=%s model=%s",
+                    kwargs.get("aux_task"), kwargs.get("provider"), kwargs.get("model"))
+    return out
+
+
+def watch_auxiliary_call(config_reader: Callable[[str, Any], Any], **kwargs: Any) -> None:
+    """``pre_auxiliary_call`` observer for a Hermes without ``auxiliary_execution``:
+    it cannot stop the call, so it records every auxiliary call that reaches a
+    guarded provider the cache shows at its limit (log line, ``/usage-guard``)."""
+    try:
+        if _aux_mode["value"] == "gate":
+            return None
+        provider = kwargs.get("provider")
+        if not isinstance(provider, str) or not provider:
+            return None
+        settings, config_ok = _read_settings(config_reader)
+        if not config_ok or not _guarded(provider, settings):
+            return None
+        source_key = settings["provider_sources"].get(provider, provider)
+        decision = _decide_provider(provider, source_key, settings, config_ok, spawn_poll=False)
+        if decision.allow or not decision.exhausted:
+            return None
+        task = str(kwargs.get("aux_task") or "auxiliary")
+        with _aux_lock:
+            first = (provider, task) not in _aux_leaks
+            _aux_leaks[(provider, task)] = _aux_leaks.get((provider, task), 0) + 1
+        (LOG.warning if first else LOG.info)(
+            "usage-guard could not stop an auxiliary call (task=%s provider=%s) at the limit (%s): "
+            "this Hermes has no auxiliary_execution middleware. Point auxiliary.%s at a provider "
+            "outside provider_keys to keep it off the subscription.", task, provider, decision.reason, task)
+    except Exception:
+        LOG.debug("usage-guard: auxiliary watch failed", exc_info=True)
+    return None
 
 
 # ── near the wall: request shaping and early notice (cache-only) ───────────
@@ -1881,7 +2122,7 @@ def shape_llm_request(config_reader: Callable[[str, Any], Any], **kwargs: Any) -
             return None
         settings, config_ok = _read_settings(config_reader)
         cap = settings["max_tokens_near_wall"]
-        if not config_ok or cap <= 0 or provider not in settings["provider_keys"]:
+        if not config_ok or cap <= 0 or not _guarded(provider, settings):
             return None
         peak = _peak_percent(provider, settings)
         if peak is None or not settings["near_wall_percent"] <= peak[0] < settings["threshold_percent"]:
@@ -1919,7 +2160,7 @@ def near_wall_notice(config_reader: Callable[[str, Any], Any], **kwargs: Any) ->
             return None
         with _near_wall_lock:
             provider = _session_provider.get(session_id)
-        if not provider or provider not in settings["provider_keys"]:
+        if not provider or not _guarded(provider, settings):
             return None
         peak = _peak_percent(provider, settings)
         key = (session_id, provider)
@@ -1949,7 +2190,8 @@ def near_wall_notice(config_reader: Callable[[str, Any], Any], **kwargs: Any) ->
 
 # Worst first: the overall state is the most severe provider state.
 # "idle" (never asked about) ranks last and only shows when every provider is idle.
-_STATE_RANK = {"blocked": 0, "unverified": 1, "near": 2, "stale": 3, "passthrough": 4, "ok": 5, "idle": 6}
+_STATE_RANK = {"blocked": 0, "unverified": 1, "near": 2, "stale": 3, "passthrough": 4, "ok": 5, "idle": 6,
+               "native": 7}
 
 
 def _status_windows(record: Any, settings: dict[str, Any], source_key: str) -> list[dict[str, Any]]:
@@ -1968,6 +2210,10 @@ def _status_windows(record: Any, settings: dict[str, Any], source_key: str) -> l
 
 def _provider_status(provider: str, settings: dict[str, Any], config_ok: bool, now: datetime) -> dict[str, Any]:
     source_key = settings["provider_sources"].get(provider, provider)
+    native = _native_guard(provider)
+    if native is not None:
+        return {"provider": provider, "source": source_key, "state": "native", "reason": native,
+                "notice": "", "peak_percent": None, "windows": [], "evidence_age_s": None}
     record = _read_cache().get("providers", {}).get(source_key)
     windows = _status_windows(record, settings, source_key)
     peak = max((w["used_percent"] for w in windows if not w["ambiguous"]), default=None)
@@ -2009,9 +2255,12 @@ def guard_status(config_reader: Callable[[str, Any], Any]) -> dict[str, Any]:
     now = _now_utc()
     providers = [_provider_status(p, settings, config_ok, now) for p in settings["provider_keys"]]
     overall = min((p["state"] for p in providers), key=_STATE_RANK.__getitem__, default="ok")
+    with _aux_lock:
+        leaks = [{"provider": p, "aux_task": t, "count": n} for (p, t), n in sorted(_aux_leaks.items())]
     return {"state": overall, "config_ok": config_ok, "threshold_percent": settings["threshold_percent"],
             "near_wall_percent": settings["near_wall_percent"], "fail_open": settings["fail_open"],
-            "providers": providers, "checked_at": now.isoformat()}
+            "providers": providers, "auxiliary": _aux_mode["value"], "auxiliary_leaks": leaks,
+            "checked_at": now.isoformat()}
 
 
 _STATE_TEXT = {
@@ -2019,6 +2268,7 @@ _STATE_TEXT = {
     "unverified": "allowed without a reading (fail_open)", "passthrough": "not guarded (no usage surface)",
     "idle": "not used yet (its first request is checked before it is sent)",
     "stale": "reading is old; refreshed before the next request",
+    "native": "handed over to the provider's own limit policy",
 }
 
 
@@ -2040,25 +2290,19 @@ def format_status(status: dict[str, Any]) -> str:
         if p["state"] in ("blocked", "unverified") and p["reason"] and not any(
                 over and w["used_percent"] >= status["threshold_percent"] for w in p["windows"]):
             lines.append(f"- reason: {_describe_reason(p['reason'])}")
+        if p["state"] == "native":
+            lines.append(f"- extra_usage is {p['reason']}: that plugin refuses before a billed request")
+    lines.append("\nChecked: chat turns, subagents, cron, background reviews, kanban workers, MoA turns, "
+                 "and delegate_task before it starts subagents.")
+    if status.get("auxiliary") == "gate":
+        lines.append("Auxiliary calls (compression, titles, vision, MoA advisors, cache keep-alives): refused "
+                     "at the limit too.")
+    else:
+        lines.append("Auxiliary calls (compression, titles, vision, MoA advisors, cache keep-alives): watched "
+                     "only. This Hermes cannot let a plugin stop them (no auxiliary_execution middleware).")
+        for leak in status.get("auxiliary_leaks") or []:
+            lines.append(f"- {leak['count']} {leak['aux_task']} call(s) reached {leak['provider']} at the limit")
     return "\n".join(lines)
-
-
-def hermes_config_reader() -> Callable[[str, Any], Any]:
-    """A settings reader for callers without a plugin ctx (the dashboard route).
-
-    Reads ``plugins.entries.usage-guard.settings`` (legacy ``config``) the way
-    ``ctx.get_config`` does. An unreadable config yields defaults, and the
-    view then reports what those defaults would decide.
-    """
-    try:
-        from hermes_cli.config import load_config_readonly
-        config = load_config_readonly() or {}
-    except Exception:
-        config = {}
-    entry = ((config.get("plugins") or {}).get("entries") or {}).get("usage-guard") or {}
-    values = entry.get("settings") if isinstance(entry.get("settings"), dict) else entry.get("config")
-    values = values if isinstance(values, dict) else {}
-    return lambda key, default=None: values.get(key, default)
 
 
 def register(ctx) -> None:
@@ -2071,9 +2315,28 @@ def register(ctx) -> None:
     def pre_llm_call(**kwargs: Any) -> Any:
         return near_wall_notice(ctx.get_config, **kwargs)
 
+    def pre_tool_call(**kwargs: Any) -> Any:
+        return gate_delegation(ctx.get_config, **kwargs)
+
+    def auxiliary_middleware(**kwargs: Any) -> Any:
+        return gate_auxiliary_execution(ctx.get_config, **kwargs)
+
+    def pre_auxiliary_call(**kwargs: Any) -> Any:
+        return watch_auxiliary_call(ctx.get_config, **kwargs)
+
     ctx.register_middleware("llm_execution", middleware)
     ctx.register_middleware("llm_request", request_shaper)
     ctx.register_hook("pre_llm_call", pre_llm_call)
+    ctx.register_hook("pre_tool_call", pre_tool_call)
+    # Auxiliary calls: refused where the host lets a plugin do that, otherwise
+    # watched and reported. Feature-detected, so one release serves both; the
+    # watcher stands down by itself while the middleware gates.
+    ctx.register_hook("pre_auxiliary_call", pre_auxiliary_call)
+    if host_supports_auxiliary_execution():
+        _aux_mode["value"] = "gate"
+        ctx.register_middleware(AUXILIARY_EXECUTION, auxiliary_middleware)
+    else:
+        _aux_mode["value"] = "watch"
 
     def status_command(raw_args: str = "") -> str:
         # Cache-only: answering never spends a read of the usage endpoint.

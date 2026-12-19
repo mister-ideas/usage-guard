@@ -1,6 +1,6 @@
 name: usage-guard
-version: 0.6.1
-description: "Keeps a Hermes agent inside its subscription allowance: refuses a provider call once a usage window is exhausted, so paid extra usage is never spent."
+version: 0.7.0
+description: "Keeps a Hermes agent inside its subscription allowance: refuses a provider call once a usage window is exhausted (chat turns, subagents, cron, background reviews, MoA, delegation, and auxiliary calls where Hermes allows it), so paid extra usage is never spent."
 author: mister-ideas
 license: MIT
 manifest_version: 1
@@ -9,9 +9,12 @@ kind: standalone
 provides_tools: []
 provides_hooks:
   - pre_llm_call
+  - pre_tool_call
+  - pre_auxiliary_call
 provides_middleware:
   - llm_execution
   - llm_request
+  - auxiliary_execution
 requires_env: []
 config_schema:
   refusal_mode:

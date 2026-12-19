@@ -95,15 +95,14 @@ def test_plugin_imports_inside_runtime_tree(guard):
 
 
 def test_aux_middleware_seam_state():
-    """Documents the auxiliary limitation: upstream has no enforcement seam.
+    """Records whether the pinned core lets a plugin stop auxiliary calls.
 
-    The guard never relies on it (see README "Auxiliary calls on stock
-    Hermes"); this probe only records what the pinned core provides.
+    The guard feature-detects it (``host_supports_auxiliary_execution``) and
+    watches the calls instead where it is missing; this only prints the state.
     """
-    from agent import auxiliary_hooks as ah
+    from hermes_cli.middleware import VALID_MIDDLEWARE
 
-    has_seam = "run_llm_execution_middleware" in inspect.getsource(ah)
-    print(f"aux-middleware seam present: {has_seam} (upstream expectation: False)")
+    print(f"auxiliary_execution middleware present: {'auxiliary_execution' in VALID_MIDDLEWARE}")
 
 
 def test_moa_config_surface_available():
@@ -187,3 +186,77 @@ def test_the_core_falls_back_after_empty_responses():
     ladder = importlib.import_module("agent.turn_empty_response")
     src = inspect.getsource(ladder.recover_empty_response)
     assert "_fallback_chain" in src and "_try_activate_fallback" in src
+
+
+# ── delegation and auxiliary coverage through the core's real dispatch ────────
+
+def _exhausted_cache(guard, monkeypatch, used=100):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    rec = dict(ok=True, fetched_at=now.isoformat(), plan=None, unavailable_reason=None,
+               codex_rate_blocked=False,
+               windows=[dict(label="Session", used_percent=used, reset_at=(now + timedelta(hours=1)).isoformat())])
+    monkeypatch.setattr(guard, "_read_cache", lambda path=None: {"providers": {"anthropic": rec}})
+    monkeypatch.setattr(guard, "_host_config", lambda: {})
+
+
+@pytest.fixture
+def core_plugins(guard, monkeypatch):
+    """The guard registered through the core's own PluginContext, on a private manager."""
+    from hermes_cli import plugins as plugins_mod
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+    mgr = PluginManager()
+    monkeypatch.setattr(plugins_mod, "_plugin_manager", mgr)
+    monkeypatch.setattr(plugins_mod, "_plugin_managers_by_home", {}, raising=False)
+    guard._aux_leaks.clear()
+    guard._session_provider.clear()
+    guard.register(PluginContext(PluginManifest(name="usage-guard", source="user"), mgr))
+    yield mgr
+    guard._aux_leaks.clear()
+    guard._session_provider.clear()
+
+
+def test_the_core_blocks_delegate_task_on_the_guards_directive(guard, core_plugins, monkeypatch):
+    """pre_tool_call carries tool_name/args/session_id, and the core turns the
+    guard's block into the tool result instead of starting subagents."""
+    from hermes_cli.plugins import get_pre_tool_call_directive
+
+    _exhausted_cache(guard, monkeypatch)
+    guard._remember_session_provider("parent-session", "anthropic")
+    action, message = get_pre_tool_call_directive(
+        "delegate_task", {"tasks": [{"goal": "x"}]}, session_id="parent-session")
+    assert action == "block" and "did not start these subagents" in message
+    action, _ = get_pre_tool_call_directive("delegate_task", {"action": "list"}, session_id="parent-session")
+    assert action is None
+
+
+def test_the_core_auxiliary_funnel_reaches_the_guard(guard, core_plugins, monkeypatch):
+    """Every auxiliary attempt passes run_with_aux_hooks. Where the core has
+    auxiliary_execution the guard refuses it (the core raises AuxiliaryCallRefused
+    and the provider is never called); where it does not, the call is counted."""
+    from agent import auxiliary_hooks as ah
+
+    _exhausted_cache(guard, monkeypatch)
+    sent = []
+
+    def call():
+        sent.append(1)
+        return "answer"
+
+    kwargs = dict(aux_task="title_generation", metadata={}, client=None, kwargs={"messages": []},
+                  provider="anthropic", model="m", api_mode="anthropic_messages")
+    if guard.host_supports_auxiliary_execution():
+        with pytest.raises(ah.AuxiliaryCallRefused):
+            ah.run_with_aux_hooks(call, **kwargs)
+        assert sent == []
+    else:
+        assert ah.run_with_aux_hooks(call, **kwargs) == "answer"
+        assert guard._aux_leaks == {("anthropic", "title_generation"): 1}
+
+
+def test_the_core_hook_names_the_guard_uses_exist():
+    from hermes_cli.plugins import VALID_HOOKS
+
+    assert {"pre_llm_call", "pre_tool_call", "pre_auxiliary_call"} <= set(VALID_HOOKS)

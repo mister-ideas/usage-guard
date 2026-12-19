@@ -27,7 +27,7 @@ jobs:
         run: python -m pip install pytest pyyaml
 
       - name: Byte-compile backend sources
-        run: python -m py_compile __init__.py dashboard/plugin_api.py scripts/package.py
+        run: python -m py_compile __init__.py scripts/package.py
 
       - name: Collect tests (zero collection fails the job)
         run: |
@@ -60,32 +60,13 @@ jobs:
           zips = list(Path("dist").glob("usage-guard-*.zip"))
           assert len(zips) == 1, zips
           names = ZipFile(zips[0]).namelist()
-          for required in ("usage-guard/plugin.yaml", "usage-guard/__init__.py", "usage-guard/README.md",
-                           "usage-guard/desktop/plugin.js", "usage-guard/dashboard/manifest.json",
-                           "usage-guard/dashboard/plugin_api.py"):
+          for required in ("usage-guard/plugin.yaml", "usage-guard/__init__.py", "usage-guard/README.md"):
               assert required in names, (required, names)
+          assert not any("/desktop/" in n or "/dashboard/" in n for n in names), names
           assert not any("/tests/" in n for n in names), names
           print("package OK:", zips[0].name)
           PY
         shell: bash
-
-  desktop-chip:
-    name: Desktop chip (Node)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: "22"
-      - name: Chip model tests against the real plugin.js
-        run: |
-          node tests/desktop/stub-sdk.mjs
-          node --test tests/desktop/chip.test.mjs
-      - name: Import allowlist
-        run: |
-          bad=$(grep -oE "from ['\"][^'\"]+['\"]" desktop/plugin.js | grep -vE "['\"](@hermes/plugin-sdk|react|react/jsx-runtime)['\"]" || true)
-          if [ -n "$bad" ]; then echo "::error::imports outside the Desktop loader allowlist: $bad"; exit 1; fi
 
   host-contract:
     name: Host contract (pinned Hermes)
@@ -95,7 +76,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Clone pinned Hermes revision
         run: |
@@ -103,7 +84,7 @@ jobs:
           # requires_hermes. Do not add a tag fallback — a tag that resolves
           # differently upstream would silently clone unpinned main.
           git clone --filter=blob:none https://github.com/NousResearch/hermes-agent.git /tmp/core
-          git -C /tmp/core checkout 2a17f1648659978cb64b7e93451bff37a85c61be
+          git -C /tmp/core checkout 6f415df206dd20882f5a15e69e6466a049460d7b
           echo "HERMES_CORE=/tmp/core" >> "$GITHUB_ENV"
 
       - name: Install core-facing dependencies
